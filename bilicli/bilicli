@@ -4,6 +4,9 @@ set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 PY="${PYTHON:-}"
+if [ -z "$PY" ] && [ -x "$DIR/.venv/bin/python3" ]; then
+  PY="$DIR/.venv/bin/python3"
+fi
 if [ -z "$PY" ]; then
   for cand in python3 python3.12 python3.11 python3.10 /opt/homebrew/bin/python3 /usr/local/bin/python3; do
     if command -v "$cand" >/dev/null 2>&1; then PY="$cand"; break; fi
