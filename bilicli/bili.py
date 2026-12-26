@@ -18,6 +18,7 @@ import json
 import os
 import random
 import re
+import select
 import shutil
 import socketserver
 import sqlite3
@@ -31,6 +32,13 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+try:
+    import termios
+    import tty
+except ImportError:  # pragma: no cover
+    termios = None  # type: ignore[assignment]
+    tty = None  # type: ignore[assignment]
 
 try:
     from curl_cffi import requests as cffi_requests
@@ -860,6 +868,83 @@ class StreamProxy:
 
 
 # --------------------------------------------------------------------------
+# 终端按键监听（↑ 上一个 / ↓ 下一个 / q 退出）
+# --------------------------------------------------------------------------
+def _parse_key_seq(seq: bytes) -> Optional[str]:
+    """解析终端按键字节序列：↑=prev，↓=next，q/Ctrl-C=quit。"""
+    if seq in (b"\x1b[A", b"\x1bOA"):
+        return "prev"
+    if seq in (b"\x1b[B", b"\x1bOB"):
+        return "next"
+    if seq in (b"q", b"Q", b"\x03"):
+        return "quit"
+    return None
+
+
+class _KeyReader:
+    """在 TTY 上开启 cbreak 模式非阻塞监听方向键，退出时恢复终端状态。"""
+
+    def __init__(self, stream: Any = None):
+        self._stream = stream if stream is not None else sys.stdin
+        self._fd: Optional[int] = None
+        self._old: Any = None
+        self.enabled = False
+
+    def __enter__(self) -> "_KeyReader":
+        if termios is None or tty is None:
+            return self
+        try:
+            if not self._stream.isatty():
+                return self
+            fd = self._stream.fileno()
+            old = termios.tcgetattr(fd)
+            tty.setcbreak(fd)
+            self._fd = fd
+            self._old = old
+            self.enabled = True
+        except Exception:
+            self._fd = None
+            self._old = None
+            self.enabled = False
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        if self.enabled and self._fd is not None and self._old is not None and termios is not None:
+            try:
+                termios.tcsetattr(self._fd, termios.TCSADRAIN, self._old)
+            except Exception:
+                pass
+        self.enabled = False
+
+    def poll(self, timeout: float = 0.1) -> Optional[str]:
+        if not self.enabled or self._fd is None:
+            if timeout > 0:
+                time.sleep(timeout)
+            return None
+        try:
+            ready, _, _ = select.select([self._fd], [], [], timeout)
+            if not ready:
+                return None
+            ch = os.read(self._fd, 1)
+            if not ch:
+                return None
+            if ch == b"\x1b":
+                buf = ch
+                for _ in range(2):
+                    r2, _, _ = select.select([self._fd], [], [], 0.03)
+                    if not r2:
+                        break
+                    nxt = os.read(self._fd, 1)
+                    if not nxt:
+                        break
+                    buf += nxt
+                return _parse_key_seq(buf)
+            return _parse_key_seq(ch)
+        except Exception:
+            return None
+
+
+# --------------------------------------------------------------------------
 # 播放器
 # --------------------------------------------------------------------------
 class Player:
@@ -867,7 +952,8 @@ class Player:
                  browser_mode: bool = True, video_mode: str = "stream",
                  prefer_codec: str = "avc", max_height: int = 0, max_qid: int = 0,
                  start_at: float = 0.0, speed: float = 1.0, extra_args: Optional[List[str]] = None,
-                 quiet: bool = False, out_dir: Optional[Path] = None):
+                 quiet: bool = False, out_dir: Optional[Path] = None,
+                 key_reader: Optional[Any] = None):
         self.client = client
         self.media = media
         self.log = log
@@ -881,6 +967,9 @@ class Player:
         self.quiet = quiet
         # 被 Ctrl-C 打断（漫游循环据此决定是否继续）
         self.interrupted = False
+        # 快捷键切集指令：prev | next | quit | None
+        self.nav_action: Optional[str] = None
+        self.key_reader = key_reader
         # realtime 模式的输出目录（漫游时统一存到用户指定目录）
         self.out_dir = Path(out_dir) if out_dir else None
         self.stats = Stats()
@@ -1166,6 +1255,7 @@ class Player:
                 target=self._realtime_download, args=(down_dir / "video.m4s",), daemon=True)
 
         rc = 0
+        prog: Optional[threading.Thread] = None
         try:
             self._ffplay = subprocess.Popen(cmd, stdin=subprocess.DEVNULL)
             if self.video_mode == "stream" and self.video is not None:
@@ -1174,11 +1264,31 @@ class Player:
                 self._video_thread.start()
             prog = threading.Thread(target=self._progress, daemon=True)
             prog.start()
-            rc = self._ffplay.wait()
-            # ffplay 被信号直接杀掉（例如 Ctrl-C 打到整个进程组）也算打断
-            if rc is not None and rc < 0:
+            if self.key_reader is not None:
+                while True:
+                    rc = self._ffplay.poll()
+                    if rc is not None:
+                        break
+                    act = self.key_reader.poll(0.1)
+                    if act in ("next", "prev", "quit"):
+                        self.nav_action = act
+                        if act == "quit":
+                            self.interrupted = True
+                        self._stop.set()
+                        if self._ffplay.poll() is None:
+                            self._ffplay.terminate()
+                            try:
+                                rc = self._ffplay.wait(timeout=3)
+                            except Exception:
+                                self._ffplay.kill()
+                                rc = self._ffplay.wait(timeout=2)
+                        break
+            else:
+                rc = self._ffplay.wait()
+            # ffplay 被信号直接杀掉（例如 Ctrl-C 打到整个进程组）也算打断；按键切集不算
+            if rc is not None and rc < 0 and not self.nav_action:
                 self.interrupted = True
-            if rc == 0:
+            if rc == 0 and not self.nav_action:
                 # 音频放完了，等视频轨把剩余缓冲拉完（浏览器也这样）
                 if self._video_thread and self._video_thread.is_alive():
                     self._video_thread.join(timeout=20)
@@ -1193,6 +1303,8 @@ class Player:
                     self._ffplay.wait(timeout=3)
                 except Exception:
                     self._ffplay.kill()
+            if prog is not None:
+                prog.join(timeout=1.0)
             if self._video_thread:
                 self._video_thread.join(timeout=5)
             self.proxy.stop()
@@ -1659,72 +1771,114 @@ def cmd_roam(args, client: Client, log: Log) -> int:
                 + (f"最多 {args.count} 个" if args.count else "不限数量")
                 + (f" · 限时 {args.hours*60+args.minutes:.0f} 分钟" if deadline else "")
                 + ("" if args.no_expand else " · 相关推荐扩张")))
-    print(C.dim("  按 Ctrl-C 停止"))
+    print(C.dim("  按 ↓ 下一个 · ↑ 上一个 · q/Ctrl-C 停止"))
     print()
 
     agg = Stats()
     played = 0
     skipped = 0
+    history: List[Dict[str, Any]] = []
+    pos = -1
     try:
-        while True:
-            if args.count and played >= args.count:
-                break
-            if deadline and time.time() >= deadline:
-                break
+        with _KeyReader() as keys:
+            while True:
+                if args.count and played >= args.count:
+                    break
+                if deadline and time.time() >= deadline:
+                    break
 
-            v = pool.next()
-            if not v:
-                log.warn("视频池已空，停止漫游")
-                break
+                if pos + 1 < len(history):
+                    pos += 1
+                    v = history[pos]
+                else:
+                    v = pool.next()
+                    if not v:
+                        log.warn("视频池已空，停止漫游")
+                        break
+                    history.append(v)
+                    pos = len(history) - 1
 
-            try:
-                media = resolve(
-                    client, v["bvid"], quality=args.quality,
-                    pn=int(v.get("pn") or 1), prefer_codec=args.codec,
-                    max_height=args.max_height, log=log,
+                try:
+                    media = resolve(
+                        client, v["bvid"], quality=args.quality,
+                        pn=int(v.get("pn") or 1), prefer_codec=args.codec,
+                        max_height=args.max_height, log=log,
+                    )
+                except Exception as exc:
+                    skipped += 1
+                    log.warn(f"跳过 {v['bvid']}：{exc}")
+                    history.pop(pos)
+                    pos -= 1
+                    continue
+                if not media.best_audio():
+                    skipped += 1
+                    log.warn(f"跳过 {v['bvid']}：没有可用音轨")
+                    history.pop(pos)
+                    pos -= 1
+                    continue
+
+                idx = played + 1
+                tag = f"[{idx}/{args.count}]" if args.count else f"[{idx}]"
+                print(f"  {C.cyan(tag)} {C.bold((media.title or v['title'])[:56])}")
+                print(C.dim(f"      {v['bvid']} · UP {media.owner or v['owner'] or '?'} · "
+                            f"{human_time(media.duration)} · {media.quality_label()}"))
+
+                player = Player(
+                    client, media, log=log, volume=args.volume,
+                    browser_mode=(args.mode != "audio"), video_mode=args.mode,
+                    prefer_codec=args.codec, max_height=args.max_height,
+                    start_at=0.0, speed=args.speed, extra_args=args.player_arg,
+                    quiet=True, out_dir=save_dir if args.mode == "realtime" else None,
+                    key_reader=keys,
                 )
-            except Exception as exc:
-                skipped += 1
-                log.warn(f"跳过 {v['bvid']}：{exc}")
-                continue
-            if not media.best_audio():
-                skipped += 1
-                log.warn(f"跳过 {v['bvid']}：没有可用音轨")
-                continue
+                player.run()
+                played += 1
+                agg.merge(player.stats)
 
-            idx = played + 1
-            tag = f"[{idx}/{args.count}]" if args.count else f"[{idx}]"
-            print(f"  {C.cyan(tag)} {C.bold((media.title or v['title'])[:56])}")
-            print(C.dim(f"      {v['bvid']} · UP {media.owner or v['owner'] or '?'} · "
-                        f"{human_time(media.duration)} · {media.quality_label()}"))
+                if player.interrupted or player.nav_action == "quit":
+                    break
 
-            player = Player(
-                client, media, log=log, volume=args.volume,
-                browser_mode=(args.mode != "audio"), video_mode=args.mode,
-                prefer_codec=args.codec, max_height=args.max_height,
-                start_at=0.0, speed=args.speed, extra_args=args.player_arg,
-                quiet=True, out_dir=save_dir if args.mode == "realtime" else None,
-            )
-            player.run()
-            played += 1
-            agg.merge(player.stats)
+                if player.nav_action == "prev":
+                    if pos > 0:
+                        pos -= 2  # 循环顶部会 +1，最终落回 pos - 1
+                        print(C.dim("      ↑ 切换上一个视频…"))
+                    else:
+                        pos = -1  # 循环顶部会 +1，最终重播 index 0
+                        print(C.dim("      ↑ 已是第一个视频，重新播放…"))
+                    continue
 
-            if player.interrupted:
-                break
+                pool.expand_from(v["bvid"])
 
-            pool.expand_from(v["bvid"])
+                if player.nav_action == "next":
+                    print(C.dim("      ↓ 切换下一个视频…"))
+                    continue
 
-            total = agg.bytes["audio"] + agg.bytes["video"]
-            rate = total * 8 / max(1.0, agg.elapsed) / 1e6
-            print(C.dim(f"      累计 {human_bytes(total)} · 已播 {played} 个"
-                        f"{' · 跳过 ' + str(skipped) if skipped else ''}"
-                        f" · 平均 {rate:.2f} Mbps · 用时 {human_time(agg.elapsed)}"))
+                total = agg.bytes["audio"] + agg.bytes["video"]
+                rate = total * 8 / max(1.0, agg.elapsed) / 1e6
+                print(C.dim(f"      累计 {human_bytes(total)} · 已播 {played} 个"
+                            f"{' · 跳过 ' + str(skipped) if skipped else ''}"
+                            f" · 平均 {rate:.2f} Mbps · 用时 {human_time(agg.elapsed)}"))
 
-            if args.count and played >= args.count:
-                break
-            if deadline and time.time() >= deadline:
-                break
-            time.sleep(random.uniform(dlo, dhi))
+                if args.count and played >= args.count:
+                    break
+                if deadline and time.time() >= deadline:
+                    break
+                delay_end = time.time() + random.uniform(dlo, dhi)
+                abort_roam = False
+                while time.time() < delay_end:
+                    act = keys.poll(min(0.1, max(0.01, delay_end - time.time())))
+                    if act == "quit":
+                        abort_roam = True
+                        break
+                    if act == "prev":
+                        pos = pos - 2 if pos > 0 else -1
+                        print(C.dim("      ↑ 切换上一个视频…"))
+                        break
+                    if act == "next":
+                        print(C.dim("      ↓ 切换下一个视频…"))
+                        break
+                if abort_roam:
+                    break
     except KeyboardInterrupt:
         print()
 

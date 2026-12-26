@@ -282,6 +282,139 @@ class TestBiliFixes(unittest.TestCase):
             p._realtime_download(Path(td) / "video.m4s")
         self.assertEqual(len(p.stats.errors), 5)
 
+    def test_parse_key_seq_arrows_and_quit(self):
+        self.assertEqual(bili._parse_key_seq(b"\x1b[A"), "prev")
+        self.assertEqual(bili._parse_key_seq(b"\x1bOA"), "prev")
+        self.assertEqual(bili._parse_key_seq(b"\x1b[B"), "next")
+        self.assertEqual(bili._parse_key_seq(b"\x1bOB"), "next")
+        self.assertEqual(bili._parse_key_seq(b"q"), "quit")
+        self.assertEqual(bili._parse_key_seq(b"Q"), "quit")
+        self.assertEqual(bili._parse_key_seq(b"\x03"), "quit")
+        self.assertIsNone(bili._parse_key_seq(b"\x1b[C"))
+        self.assertIsNone(bili._parse_key_seq(b"x"))
+
+    def test_player_run_handles_next_key_without_interrupt(self):
+        m = bili.Media()
+        m.title = "keytest"
+        m.audio = [bili.Track("audio", "http://example/a.m4s", [], bandwidth=64000)]
+
+        class _FakeProc:
+            def __init__(self):
+                self._rc = None
+
+            def poll(self):
+                return self._rc
+
+            def terminate(self):
+                self._rc = -15
+
+            def kill(self):
+                self._rc = -9
+
+            def wait(self, timeout=None):
+                self._rc = -15 if self._rc is None else self._rc
+                return self._rc
+
+        class _FakeProxy:
+            port = 12345
+
+            def __init__(self, *a, **k):
+                self.tee = {}
+
+            def start(self):
+                pass
+
+            def stop(self):
+                pass
+
+            def url_for(self, name):
+                return f"http://127.0.0.1:12345/{name}.m4s"
+
+        class _FakeKeys:
+            def poll(self, timeout=0.1):
+                return "next"
+
+        p = bili.Player(
+            types.SimpleNamespace(impersonate="chrome", logged_in=False),
+            m, log=bili.Log(quiet=True), quiet=True, key_reader=_FakeKeys(),
+        )
+        with mock.patch.object(bili.Player, "find_player", return_value=("ffplay", "ffplay")), \
+             mock.patch.object(bili, "StreamProxy", _FakeProxy), \
+             mock.patch.object(bili.subprocess, "Popen", return_value=_FakeProc()):
+            p.run()
+        self.assertEqual(p.nav_action, "next")
+        self.assertFalse(p.interrupted)
+
+    def test_cmd_roam_up_down_history_navigation(self):
+        played_order = []
+        actions = ["next", "prev", "prev", "next", "next", "quit"]
+
+        class _FakePool:
+            def __init__(self, *a, **k):
+                self.items = [
+                    {"bvid": "BV1AAA00001", "title": "A", "owner": "u", "pn": 1},
+                    {"bvid": "BV1BBB00002", "title": "B", "owner": "u", "pn": 1},
+                    {"bvid": "BV1CCC00003", "title": "C", "owner": "u", "pn": 1},
+                ]
+
+            def next(self):
+                return self.items.pop(0) if self.items else None
+
+            def expand_from(self, bvid):
+                pass
+
+        class _FakePlayer:
+            def __init__(self, client, media, **k):
+                self.media = media
+                self.stats = bili.Stats()
+                self.nav_action = None
+                self.interrupted = False
+
+            def run(self):
+                played_order.append(self.media.bvid)
+                act = actions.pop(0)
+                self.nav_action = act
+                if act == "quit":
+                    self.interrupted = True
+                return 0
+
+        class _NoopKeyReader:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                pass
+
+            def poll(self, timeout=0.1):
+                return None
+
+        def fake_resolve(client, bvid, **k):
+            m = bili.Media()
+            m.bvid = bvid
+            m.title = bvid
+            m.owner = "u"
+            m.duration = 60
+            m.audio = [bili.Track("audio", "http://example/a.m4s", [], bandwidth=64000)]
+            return m
+
+        args = types.SimpleNamespace(
+            target=None, source="popular", keyword="", mid=0,
+            delay="0-0", minutes=0.0, hours=0.0, shuffle=False,
+            no_expand=True, min_duration=0, max_duration=0, save_dir=None,
+            count=0, quality="auto", codec="avc", max_height=0,
+            volume=80, mode="stream", speed=1.0, player_arg=[], quiet=True,
+        )
+        with mock.patch.object(bili, "VideoPool", _FakePool), \
+             mock.patch.object(bili, "resolve", side_effect=fake_resolve), \
+             mock.patch.object(bili, "Player", _FakePlayer), \
+             mock.patch.object(bili, "_KeyReader", _NoopKeyReader):
+            rc = bili.cmd_roam(args, types.SimpleNamespace(), bili.Log(quiet=True))
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            played_order,
+            ["BV1AAA00001", "BV1BBB00002", "BV1AAA00001", "BV1AAA00001", "BV1BBB00002", "BV1CCC00003"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
