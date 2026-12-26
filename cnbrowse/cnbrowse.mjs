@@ -11,9 +11,10 @@
  *   * 全部流量走 127.0.0.1 的调试端口，浏览器引擎本身对外发起的就是正常 HTTPS。
  */
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 // ────────────────────────────────────────────────────────────────────────────
 // 小工具
@@ -213,11 +214,19 @@ class CDP {
   constructor(wsUrl) {
     this.ws = new WebSocket(wsUrl);
     this.id = 0;
+    this.closed = false;
     this.pending = new Map();
     this.handlers = new Map();     // method -> Set(fn)
     this.ready = new Promise((res, rej) => {
       this.ws.addEventListener('open', () => res(), { once: true });
       this.ws.addEventListener('error', (e) => rej(new Error(`CDP 连接失败: ${e.message || e.type}`)), { once: true });
+    });
+    this.ws.addEventListener('close', () => {
+      this.closed = true;
+      for (const [, p] of this.pending) {
+        p.rej(new Error(`${p.method}: CDP 连接已关闭`));
+      }
+      this.pending.clear();
     });
     this.ws.addEventListener('message', (ev) => {
       let m; try { m = JSON.parse(ev.data); } catch { return; }
@@ -238,6 +247,9 @@ class CDP {
     return () => this.handlers.get(method)?.delete(fn);
   }
   send(method, params = {}, sessionId) {
+    if (this.closed || this.ws.readyState !== 1) {
+      return Promise.reject(new Error(`${method}: CDP 连接已关闭`));
+    }
     return new Promise((res, rej) => {
       const id = ++this.id;
       const t = setTimeout(() => { if (this.pending.has(id)) { this.pending.delete(id); rej(new Error(`${method} 超时`)); } }, 90000);
@@ -249,7 +261,7 @@ class CDP {
       this.ws.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
     });
   }
-  close() { try { this.ws.close(); } catch {} }
+  close() { this.closed = true; try { this.ws.close(); } catch {} }
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -297,10 +309,6 @@ function findChrome(explicit, preferHeadless) {
   const fromCache = findInPlaywrightCache(preferHeadless);
   if (fromCache) return fromCache;
   for (const p of SYSTEM_BROWSERS) if (existsSync(p)) return p;
-  const extra = [
-    '/Applications/Firefox.app/Contents/MacOS/firefox',
-    '/Applications/Safari.app/Contents/MacOS/Safari',
-  ];
   throw new Error('找不到 Chrome/Chromium。请安装 Google Chrome，或用 --chrome <路径> 指定内核');
 }
 
@@ -412,11 +420,9 @@ class Browser {
   }
 
   async close() {
+    try { await this.cdp?.send('Browser.close').catch(() => {}); } catch {}
     try { this.cdp?.close(); } catch {}
     try { rmSync(join(this.profileDir, '.cnbrowse.lock'), { force: true }); } catch {}
-    try {
-      await fetch(`http://127.0.0.1:${this.port}/json/close/` , {}).catch(() => {});
-    } catch {}
     if (this.proc && this.proc.exitCode === null) {
       this.proc.kill('SIGTERM');
       await sleep(400);
@@ -463,7 +469,7 @@ class Page {
       const r = p.response;
       this.lastActivity = Date.now();
       let host = ''; try { host = new URL(r.url).hostname; } catch {}
-      this.reqs.set(p.requestId, { url: r.url, type: p.type, status: r.status, mime: r.mimeType, host, cache: !!(r.fromDiskCache || r.fromMemoryCache) });
+      this.reqs.set(p.requestId, { url: r.url, type: p.type, status: r.status, mime: r.mimeType, host, cache: !!(r.fromDiskCache || r.fromMemoryCache), ts: Date.now() });
       if (host) {
         this.hosts.set(host, (this.hosts.get(host) || 0) + 1);
         this.hostDelta.set(host, (this.hostDelta.get(host) || 0) + 1);
@@ -482,12 +488,15 @@ class Page {
       const n = p.encodedDataLength || 0;
       this.bytes += n;
       const r = this.reqs.get(p.requestId);
+      this.reqs.delete(p.requestId);
       if (r) { r.bytes = n;
         this.byType.set(r.type, (this.byType.get(r.type) || 0) + n);
         this.byTypeDelta.set(r.type, (this.byTypeDelta.get(r.type) || 0) + n); }
     }, S));
     this._offs.push(this.cdp.on('Network.loadingFailed', (p, sid) => {
-      if (sid === S) this.failed++;
+      if (sid !== S) return;
+      this.reqs.delete(p.requestId);
+      this.failed++;
     }, S));
     // 直播/FLV 走 WebSocket，不属于普通请求，需要单独计入字节
     this._offs.push(this.cdp.on('Network.webSocketFrameReceived', (p, sid) => {
@@ -547,17 +556,18 @@ class Page {
     }, S);
   }
 
-  async navigate(url, timeout = 45000) {
+  async navigate(url, timeout = 45000, referrer = '', isStopped = () => false) {
     const t0 = Date.now();
-    await this.cdp.send('Page.navigate', { url }, this.S);
-    await this.waitForLoad(timeout);
+    const params = referrer ? { url, referrer } : { url };
+    await this.cdp.send('Page.navigate', params, this.S);
+    await this.waitForLoad(timeout, isStopped);
     return Date.now() - t0;
   }
 
-  async waitForLoad(timeout = 45000) {
+  async waitForLoad(timeout = 45000, isStopped = () => false) {
     const end = Date.now() + timeout;
     while (Date.now() < end) {
-      if (this.crashed) return false;
+      if (this.crashed || isStopped()) return false;
       try {
         const rs = await this.evaluate('document.readyState', false, 3000);
         if (rs === 'complete') return true;
@@ -568,10 +578,11 @@ class Page {
   }
 
   /** 等网络静默：一段时间内没有新的数据到达 */
-  async waitForQuiet(quietMs = 1200, maxMs = 15000) {
+  async waitForQuiet(quietMs = 1200, maxMs = 15000, isStopped = () => false) {
     const end = Date.now() + maxMs;
     let last = this.lastActivity;
     while (Date.now() < end) {
+      if (this.crashed || isStopped()) return false;
       await sleep(200);
       if (this.lastActivity === last) {
         if (Date.now() - last >= quietMs) return true;
@@ -608,22 +619,24 @@ class Page {
   }
 
   /** 把页面滚到底（触发所有懒加载） */
-  async scrollThrough({ maxSteps = 25, onStep } = {}) {
+  async scrollThrough({ maxSteps = 25, onStep, isStopped = () => false } = {}) {
     let lastH = 0, same = 0;
     for (let i = 0; i < maxSteps; i++) {
+      if (this.crashed || isStopped()) break;
       const h = await this.evaluate('document.body ? document.body.scrollHeight : 0').catch(() => 0);
       await this.wheel(1);
-      await this.waitForQuiet(500, 2500);
+      await this.waitForQuiet(500, 2500, isStopped);
       if (onStep) onStep(i, h);
       if (h && h === lastH) { if (++same >= 2) break; } else same = 0;
       lastH = h;
-      if (Math.random() < 0.25) await sleep(randInt(600, 2200)); // 偶尔停下来看看
+      if (!isStopped() && Math.random() < 0.25) await sleep(randInt(600, 2200)); // 偶尔停下来看看
     }
   }
 
   /** 从当前页面挑一个"像文章/详情"的同域链接 */
   async pickArticleLink(sameHost = true, exclude = []) {
-    const host = (() => { try { return new URL(this.url).hostname; } catch { return ''; } })();
+    const curUrl = await this.url();
+    const host = (() => { try { return new URL(curUrl).hostname; } catch { return ''; } })();
     const links = await this.evaluate(`
       (() => {
         const out = [];
@@ -801,7 +814,7 @@ class Page {
    * 让页面里的视频真正播放起来，并停留指定秒数。
    * 走的是页面自己的播放器（HLS/DASH/原生 video），因此媒体流量与真人观看完全一致。
    */
-  async playPageVideo(maxSeconds) {
+  async playPageVideo(maxSeconds, isStopped = () => false) {
     const bytesBefore = this.bytes;
     const found = await this.probeVideos();
     if (!found.length) return { played: false, reason: 'no-video' };
@@ -829,6 +842,7 @@ class Page {
       };
       vs.sort((a, b) => sc(b) - sc(a));
       const v = vs[0];
+      document[Symbol.for('cnbrowse.activeVideo')] = v;
       // 把播放器滚到视口中央，确保人眼能看到画面
       try { v.scrollIntoView({ block: 'center', inline: 'center' }); } catch (e) {}
       await new Promise((r) => setTimeout(r, 350));
@@ -847,20 +861,21 @@ class Page {
     try { await this.evaluate(startScript, true, 6000, ctxId); } catch {}
 
     const probeT = `(() => {
-      const vs = [...document.querySelectorAll('video')];
-      if (!vs.length) return null;
-      const v = vs[0];
+      const sym = Symbol.for('cnbrowse.activeVideo');
+      const v = (document[sym] && document[sym].isConnected) ? document[sym] : document.querySelector('video');
+      if (!v) return null;
       return { t: v.currentTime || 0, paused: !!v.paused, ended: !!v.ended,
                dur: Number.isFinite(v.duration) ? v.duration : 0 };
     })()`;
 
     const limitMs = Math.max(3, maxSeconds) * 1000;
     const t0 = Date.now();
-    let lastT = null, advanced = 0, dur = best.vids[0]?.dur || 0;
+    let lastT = null, advanced = 0, dur = best.best?.dur || 0;
     let shotTaken = false, onScreen = null, mutedState = null;
     while (Date.now() - t0 < limitMs) {
-      if (this.crashed) break;
+      if (this.crashed || isStopped()) break;
       await sleep(1000);
+      if (this.crashed || isStopped()) break;
       let st = null;
       try { st = await this.evaluate(probeT, false, 3000, ctxId); } catch { break; }
       if (!st) break;
@@ -873,7 +888,8 @@ class Page {
         // 记录播放器是否真的落在视口里（有些站点只是隐藏的预加载 <video>）
         try {
           const pos = await this.evaluate(`(() => {
-            const v = document.querySelector('video');
+            const sym = Symbol.for('cnbrowse.activeVideo');
+            const v = (document[sym] && document[sym].isConnected) ? document[sym] : document.querySelector('video');
             if (!v) return null;
             const r = v.getBoundingClientRect();
             return { w: Math.round(r.width), h: Math.round(r.height),
@@ -903,6 +919,12 @@ class Page {
 
   /** 取走自上次 mark 以来的增量（并重置增量桶） */
   takeDelta() {
+    if (this.reqs.size > 1000) {
+      const cutoff = Date.now() - 60000;
+      for (const [id, info] of this.reqs) {
+        if ((info?.ts || 0) < cutoff) this.reqs.delete(id);
+      }
+    }
     const d = {
       bytes: this.bytes - this._mark.bytes,
       requests: this.requests - this._mark.requests,
@@ -1018,6 +1040,7 @@ function parseArgs(argv) {
     statsFile: '', chrome: '', port: 0, seed: '', heavyOnly: false, verbose: false,
     concurrency: 1, maxRate: 0, noImage: false, saveFailed: false, targetBytes: 0,
     video: true, videoSeconds: [8, 25], screenshots: '', urls: [], videoRoam: false,
+    proxy: '', noRisk: false,
   };
   const a = argv.slice();
   const need = (i, k) => { if (i + 1 >= a.length) throw new Error(`${k} 需要一个参数`); return a[i + 1]; };
@@ -1034,6 +1057,8 @@ function parseArgs(argv) {
       case '--profile': o.profile = need(i, k); i++; break;
       case '--stats-file': o.statsFile = need(i, k); i++; break;
       case '--chrome': o.chrome = need(i, k); i++; break;
+      case '--proxy': o.proxy = need(i, k); i++; break;
+      case '--no-risk': o.noRisk = true; break;
       case '--port': o.port = parseInt(need(i, k), 10); i++; break;
       case '--concurrency': o.concurrency = Math.max(1, parseInt(need(i, k), 10)); i++; break;
       case '--max-rate': o.maxRate = parseFloat(need(i, k)) * 1e6; i++; break;
@@ -1099,6 +1124,8 @@ cnbrowse —— 用真实浏览器随机浏览国内网站，产生与真人上�
       --profile <目录>    浏览器 profile 目录（保留 Cookie/缓存，默认 ~/.config/cnbrowse/...）
       --stats-file <路径> 持续把统计写入 JSON
       --chrome <路径>     指定 Chrome/Chromium 可执行文件
+      --proxy <地址>      代理地址（如 http://127.0.0.1:7890）
+      --no-risk           排除已知高风控站点
       --port <端口>       调试端口（默认随机）
       --headed            显示浏览器窗口（默认无头；窗口可配合隐藏）
       --audio             允许播放声音（默认静音）
@@ -1107,8 +1134,28 @@ cnbrowse —— 用真实浏览器随机浏览国内网站，产生与真人上�
   -h, --help              显示帮助
 `;
 
-function resolveSites(o) {
+function resolveSites(o, extraSitesFile = join(homedir(), '.config', 'cnbrowse', 'sites.json')) {
   let pool = SITES.slice();
+  if (extraSitesFile && existsSync(extraSitesFile)) {
+    try {
+      const extra = JSON.parse(readFileSync(extraSitesFile, 'utf8'));
+      if (Array.isArray(extra)) {
+        const seenUrls = new Set(pool.map((s) => s.u));
+        for (const item of extra) {
+          if (item && typeof item.n === 'string' && typeof item.u === 'string' && !seenUrls.has(item.u)) {
+            seenUrls.add(item.u);
+            pool.push({
+              n: item.n,
+              u: item.u,
+              c: typeof item.c === 'string' ? item.c : 'custom',
+              heavy: !!item.heavy,
+              ...(item.risk ? { risk: true } : {}),
+            });
+          }
+        }
+      }
+    } catch {}
+  }
   // --url：直接指定页面，忽略内置站点池（便于测试具体播放页）
   if (o.urls && o.urls.length) {
     return o.urls.map((u) => {
@@ -1117,18 +1164,20 @@ function resolveSites(o) {
       return { n: host, u, c: 'custom', heavy: true };
     });
   }
+  if (o.noRisk) pool = pool.filter((s) => !s.risk);
   if (o.heavyOnly) pool = pool.filter((s) => s.heavy);
   if (o.categories.length) {
     const cs = o.categories.map((c) => c.toLowerCase());
-    const bad = cs.filter((c) => !CATEGORIES.includes(c));
-    if (bad.length) throw new Error(`未知类别: ${bad.join(', ')}（可用: ${CATEGORIES.join(', ')}）`);
+    const validCategories = [...new Set(pool.concat(SITES).map((s) => s.c))];
+    const bad = cs.filter((c) => !validCategories.includes(c));
+    if (bad.length) throw new Error(`未知类别: ${bad.join(', ')}（可用: ${validCategories.join(', ')}）`);
     pool = pool.filter((s) => cs.includes(s.c));
   }
   if (o.sites.length) {
     const wanted = [];
     for (const raw of o.sites) {
       const q = raw.trim().toLowerCase();
-      const hit = SITES.filter((s) =>
+      const hit = pool.filter((s) =>
         s.n.toLowerCase() === q || s.c === q ||
         s.n.toLowerCase().includes(q) ||
         s.u.toLowerCase().includes(q));
@@ -1155,8 +1204,25 @@ class Runner {
     this.browser = browser;
     this.traffic = new Traffic(opts.statsFile);
     this.stopped = false;
-    this.visited = new Map();   // 域名 -> 上次访问时间，避免过于频繁
+    this.visited = new Map();   // 域名 -> 上次访问时间（或冷却截止基准时间），避免过于频繁
+    this.failCounts = new Map(); // 域名 -> 连续失败次数
     this.recent = [];
+  }
+
+  noteSiteResult(site, ok) {
+    const h = this.hostOf(site?.u || '');
+    if (!h) return;
+    if (ok) {
+      this.failCounts.delete(h);
+      return;
+    }
+    const n = (this.failCounts.get(h) || 0) + 1;
+    this.failCounts.set(h, n);
+    if (n >= 3) {
+      // 连续失败 3 次，冷却 30 分钟（nextSite 的条件是 now - last > 6 分钟）
+      this.visited.set(h, Date.now() + 24 * 60 * 1000);
+      this.failCounts.delete(h);
+    }
   }
 
   log(msg) { if (!this.o.quiet) process.stdout.write(msg); }
@@ -1194,26 +1260,28 @@ class Runner {
   }
 
   /** 浏览单个页面（导航 + 滚动 + 刺激加载），返回该页流量 */
-  async visit(page, url, label, dwell = true) {
+  async visit(page, url, label, dwell = true, referrer = '') {
+    const t0 = Date.now();
+    const isStopped = () => this.stopped;
     page.mark();
     try {
-      await page.navigate(url, 45000);
+      await page.navigate(url, 45000, referrer, isStopped);
     } catch (e) {
-      return { ...page.takeDelta(), title: '', err: e.message };
+      return { ...page.takeDelta(), title: '', err: e.message, sec: Math.max(0.001, (Date.now() - t0) / 1000) };
     }
-    await page.waitForQuiet(1200, 12000);
+    await page.waitForQuiet(1200, 12000, isStopped);
     if (this.o.verbose) this.logln(C.dim(`      ${url.slice(0, 110)}`));
 
     // 滚动触发懒加载
-    await page.scrollThrough({ maxSteps: randInt(6, 18) });
+    await page.scrollThrough({ maxSteps: randInt(6, 18), isStopped });
     await page.stimulate();
 
     // 页面里有视频就播一会儿：媒体流量与真人观看一致
     let video = null;
-    if (this.o.video) {
+    if (this.o.video && !this.stopped) {
       const maxSec = randInt(this.o.videoSeconds[0], this.o.videoSeconds[1]);
       try {
-        video = await page.playPageVideo(maxSec);
+        video = await page.playPageVideo(maxSec, isStopped);
         if (video && video.played) {
           this.traffic.videoPages++;
           if (this.o.verbose) {
@@ -1227,27 +1295,28 @@ class Runner {
 
     // 停留（期间偶尔滚动，产生少量后续请求）
     // 已经看了一会儿视频的话，停留时间折半，更像"看两眼就走"
-    if (dwell) {
+    if (dwell && !this.stopped) {
       const base = randInt(this.o.minDwell, this.o.maxDwell);
       const s = (video && video.played) ? Math.max(1, Math.round(base / 2)) : base;
       const end = Date.now() + s * 1000;
       while (Date.now() < end && !this.stopped) {
         await sleep(randInt(300, 900));
-        if (Math.random() < 0.35) await page.wheel(1);
+        if (Math.random() < 0.35 && !this.stopped) await page.wheel(1);
       }
     }
-    await page.waitForQuiet(400, 2000);
+    await page.waitForQuiet(400, 2000, isStopped);
     const title = await page.title();
-    return { ...page.takeDelta(), title, video };
+    return { ...page.takeDelta(), title, video, sec: Math.max(0.001, (Date.now() - t0) / 1000) };
   }
 
   async browseOnce(page, site) {
     const res = { site, bytes: 0, pages: 0 };
     const r0 = await this.visit(page, site.u, site.n, true);
+    this.noteSiteResult(site, !(r0.err && r0.bytes === 0));
     res.bytes += r0.bytes; res.pages++;
     const shown = (r0.title || site.n).slice(0, 50);
     this.logln(`\n  ${C.green('▶')} ${C.bold(site.n.padEnd(11))}${C.dim(site.u.replace(/^https?:\/\//, '').slice(0, 30).padEnd(31))}` +
-      ` ${C.cyan(fmtBytes(r0.bytes).padStart(9))} ${C.dim(fmtRate(r0.bytes / Math.max(1, r0.sec ?? 1)).padStart(9))}  ${C.dim(shown)}`);
+      ` ${C.cyan(fmtBytes(r0.bytes).padStart(9))} ${C.dim(fmtRate((r0.bytes * 8) / Math.max(0.001, r0.sec ?? 1)).padStart(9))}  ${C.dim(shown)}`);
     if (r0.video && r0.video.played) {
       this.logln(C.dim(`      ▶ 已播放视频 ${r0.video.advanced}s` +
         `（页面时长 ${r0.video.duration || '直播/?'}s）` +
@@ -1274,7 +1343,7 @@ class Runner {
       const link = await page.pickArticleLink(true, seen);
       if (!link) break;
       seen.push(link.u);
-      const r = await this.visit(page, link.u, site.n, true);
+      const r = await this.visit(page, link.u, site.n, true, site.u);
       res.bytes += r.bytes; res.pages++;
       this.logln(`  ${C.cyan('  └ 详情')}${' '.repeat(4)}${C.dim(link.host.slice(0, 30).padEnd(31))} ` +
         `${C.cyan(fmtBytes(r.bytes).padStart(9))}  ${C.dim((r.title || link.t).slice(0, 52))}`);
@@ -1305,11 +1374,9 @@ class Runner {
   async pace() {
     const o = this.o;
     if (!o.maxRate) return;
-    while (!this.stopped && this.traffic.rate > o.maxRate) {
+    while (!this.stopped && !this.shouldStop() && this.traffic.rate > o.maxRate) {
       await sleep(400);
-      if (this.traffic.bytes / this.traffic.elapsed < o.maxRate) break;
-      // 速率是累计平均，若已超得不多就继续走
-      if (this.traffic.rate < o.maxRate * 1.08) break;
+      if (this.traffic.rate <= o.maxRate * 1.05) break;
     }
   }
 
@@ -1335,8 +1402,15 @@ class Runner {
           catch (e) {
             if (!o.quiet) console.error(C.yellow(`  ! ${site.n} 出错: ${e.message}`));
             this.traffic.failed++;
+            this.noteSiteResult(site, false);
           }
           if (this.shouldStop()) break;
+          if (page.crashed) {
+            if (!o.quiet) console.error(C.yellow('  ! 标签页已崩溃，正在重建…'));
+            try { await page.close(); } catch {}
+            try { page = await this.browser.newPage(); }
+            catch (e) { if (!o.quiet) console.error(C.red(`  标签页重建失败: ${e.message}`)); break; }
+          }
           await this.pace();                   // 速率/节奏控制
           await sleep(randInt(600, 2600));     // 换站之间的自然停顿
         }
@@ -1399,6 +1473,12 @@ class Runner {
         this.logln('  ' + this.traffic.line());
 
         if (this.shouldStop()) break;
+        if (page.crashed) {
+          this.logln(C.yellow('  ! 标签页已崩溃，正在重建…'));
+          try { await page.close(); } catch {}
+          try { page = await this.browser.newPage(); }
+          catch (e) { this.logln(C.red(`  标签页重建失败: ${e.message}`)); break; }
+        }
 
         // 先把当前页发现的视频链接全部收进队列，用完再从新页面继续收集
         if (queue.length < 5) {
@@ -1434,7 +1514,7 @@ async function main() {
   if (o.listCategories) { console.log(CATEGORIES.join('  ')); return 0; }
   if (o.listSites) {
     console.log('');
-    console.log(C.bold(`站点池（${SITES.length} ��）`));
+    console.log(C.bold(`站点池（${SITES.length} 个）`));
     for (const c of CATEGORIES) {
       const list = SITES.filter((s) => s.c === c);
       console.log(`\n${C.cyan(c)} (${list.length})`);
@@ -1511,8 +1591,18 @@ async function main() {
   return 0;
 }
 
-main().then((rc) => process.exit(rc)).catch((e) => {
-  console.error(C.red(`\n错误: ${e.message}\n`));
-  if (process.env.CNBROWSE_DEBUG) console.error(e.stack);
-  process.exit(1);
-});
+const isMain = (() => {
+  try {
+    return !!process.argv[1] && realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1]);
+  } catch { return false; }
+})();
+
+if (isMain) {
+  main().then((rc) => process.exit(rc)).catch((e) => {
+    console.error(C.red(`\n错误: ${e.message}\n`));
+    if (process.env.CNBROWSE_DEBUG) console.error(e.stack);
+    process.exit(1);
+  });
+}
+
+export { parseSize, fmtBytes, fmtRate, SITES, CATEGORIES, resolveSites, parseArgs, CDP, Browser, Page, Traffic, Runner };

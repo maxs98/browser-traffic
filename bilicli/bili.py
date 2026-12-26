@@ -18,6 +18,7 @@ import json
 import os
 import random
 import re
+import select
 import shutil
 import socketserver
 import sqlite3
@@ -26,9 +27,18 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+try:
+    import termios
+    import tty
+except ImportError:  # pragma: no cover
+    termios = None  # type: ignore[assignment]
+    tty = None  # type: ignore[assignment]
 
 try:
     from curl_cffi import requests as cffi_requests
@@ -61,6 +71,11 @@ QUALITY_NAMES = {
 }
 # 浏览器上更常见的编码优先：H.264 -> AV1 -> HEVC
 CODEC_PREF = ("avc1", "av01", "hev1", "hvc1")
+CODEC_GROUPS = {
+    "avc": ("avc1",),
+    "av01": ("av01",),
+    "hev1": ("hev1", "hvc1"),
+}
 
 
 # --------------------------------------------------------------------------
@@ -329,6 +344,19 @@ class Client:
                         self.mixin_key(force=True)
         raise RuntimeError(str(last))
 
+    def expand_url(self, url: str) -> str:
+        """跟随短链重定向并返回最终 URL（如 b23.tv）。"""
+        resp = None
+        try:
+            resp = self.s.get(url, timeout=15, allow_redirects=True)
+            return str(getattr(resp, "url", "") or url)
+        finally:
+            if resp is not None:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+
     # ---- 具体业务接口 ----
     def view(self, bvid: Optional[str] = None, aid: Optional[int] = None) -> Dict[str, Any]:
         p: Dict[str, Any] = {}
@@ -444,18 +472,27 @@ class Media:
         top_q = max(t.qid for t in pool)
         pool = [t for t in pool if t.qid == top_q]        # 先取最高清晰度
         if prefer != "any":
-            ranked = {c: i for i, c in enumerate(CODEC_PREF)}
+            preferred = CODEC_GROUPS.get(prefer, (prefer,))
+            order = tuple(dict.fromkeys((*preferred, *CODEC_PREF)))
+
             def key(t: Track) -> Tuple[int, int]:
-                fam = next((i for i, c in enumerate(CODEC_PREF) if t.codec.startswith(c)),
-                           len(CODEC_PREF))
+                fam = next((i for i, c in enumerate(order) if t.codec.startswith(c)),
+                           len(order))
                 return (fam, -t.bandwidth)
-            best = min(pool, key=key)
-            return best
+            return min(pool, key=key)
         return max(pool, key=lambda t: t.bandwidth)
 
     def quality_label(self, qid: Optional[int] = None) -> str:
         q = qid if qid is not None else self.current_quality
         return QUALITY_NAMES.get(q, f"Q{q}")
+
+
+def _range_start(content_range: Optional[str]) -> int:
+    """从 `bytes 1024-2047/5408198` 里取出起始偏移，默认 0。"""
+    if not content_range:
+        return 0
+    m = re.match(r"\s*bytes\s+(\d+)-", content_range, re.I)
+    return int(m.group(1)) if m else 0
 
 
 def _total_from_range(content_range: Optional[str]) -> int:
@@ -605,9 +642,20 @@ def parse_target(raw: str) -> Dict[str, Any]:
     m = _EP_RE.fullmatch(s)
     if m:
         return {"kind": "episode", "ep_id": int(m.group(1))}
-    if s.startswith("BV") or s.isdigit():
+    if s.startswith("BV"):
         return {"kind": "video", "bvid": s}
+    if s.isdigit():
+        return {"kind": "video", "aid": int(s)}
     return {"kind": "keyword", "keyword": s}
+
+
+def resolve_target_ref(client: Client, raw: str) -> Dict[str, Any]:
+    """解析目标；若为 b23.tv 等短链则先跟随重定向再二次解析。"""
+    ref = parse_target(raw)
+    if ref["kind"] == "url":
+        final_url = client.expand_url(ref["url"])
+        ref = parse_target(final_url)
+    return ref
 
 
 # --------------------------------------------------------------------------
@@ -637,6 +685,34 @@ class StreamProxy:
         self.port = 0
         self._throttle_lock = threading.Lock()
         self._next_send = 0.0
+        self._tls = threading.local()
+        self._sessions: List[Any] = []
+        self._sessions_lock = threading.Lock()
+
+    def _get_session(self) -> Any:
+        """为每个代理工作线程创建独立 curl_cffi Session，避免跨线程共享 Session。"""
+        sess = getattr(self._tls, "session", None)
+        if sess is not None:
+            return sess
+        impersonate = getattr(self.client, "impersonate", None)
+        if not impersonate:
+            return self.client.s
+        sess = cffi_requests.Session(impersonate=impersonate)
+        base_headers = getattr(self.client.s, "headers", None) or {}
+        if "accept-language" in base_headers:
+            sess.headers.update({"accept-language": base_headers["accept-language"]})
+        base_cookies = getattr(self.client.s, "cookies", None)
+        if base_cookies is not None and hasattr(base_cookies, "jar"):
+            for ck in list(base_cookies.jar):
+                if "bilibili" in (ck.domain or "") or not ck.domain:
+                    try:
+                        sess.cookies.set(ck.name, ck.value, domain=ck.domain or ".bilibili.com")
+                    except Exception:
+                        pass
+        self._tls.session = sess
+        with self._sessions_lock:
+            self._sessions.append(sess)
+        return sess
 
     @property
     def idle_seconds(self) -> float:
@@ -675,11 +751,12 @@ class StreamProxy:
                     upstream_headers["range"] = rng
                 resp = None
                 last_err: Optional[Exception] = None
+                upstream = proxy._get_session()
                 for url in [track.url] + track.backup:
                     try:
-                        resp = proxy.client.s.get(url, headers=upstream_headers,
-                                                  timeout=30, stream=True)
-                        # 2xx 正常；416 表示 Range 超出末尾，同样是有效语义，需��传
+                        resp = upstream.get(url, headers=upstream_headers,
+                                            timeout=30, stream=True)
+                        # 2xx 正常；416 表示 Range 超出末尾，同样是有效语义，需透传
                         if resp.status_code < 400 or resp.status_code == 416:
                             break
                         resp.close()
@@ -703,6 +780,7 @@ class StreamProxy:
                     if head_only:
                         return
                     slot = proxy.tee.get(name)
+                    write_pos = _range_start(resp.headers.get("content-range")) if resp.status_code == 206 else 0
                     for chunk in resp.iter_content(proxy.chunk):
                         if not chunk:
                             continue
@@ -711,10 +789,20 @@ class StreamProxy:
                         proxy._pace(len(chunk))
                         _t = time.time()
                         proxy._last_activity = _t
-                        if slot is not None:
+                        if slot is not None and slot.get("handle") is not None and resp.status_code in (200, 206):
                             try:
-                                slot["handle"].write(chunk)
-                                slot["written"] += len(chunk)
+                                lock = slot.get("lock")
+                                if lock is not None:
+                                    with lock:
+                                        slot["handle"].seek(write_pos)
+                                        slot["handle"].write(chunk)
+                                        write_pos += len(chunk)
+                                        slot["written"] = max(slot.get("written", 0), write_pos)
+                                else:
+                                    slot["handle"].seek(write_pos)
+                                    slot["handle"].write(chunk)
+                                    write_pos += len(chunk)
+                                    slot["written"] = max(slot.get("written", 0), write_pos)
                             except Exception as exc:
                                 proxy.stats.note_error(f"{name} 写入本地失败: {exc}")
                                 slot["handle"] = None
@@ -769,6 +857,91 @@ class StreamProxy:
             except Exception:
                 pass
         self._server = None
+        with self._sessions_lock:
+            sessions = list(self._sessions)
+            self._sessions.clear()
+        for sess in sessions:
+            try:
+                sess.close()
+            except Exception:
+                pass
+
+
+# --------------------------------------------------------------------------
+# 终端按键监听（↑ 上一个 / ↓ 下一个 / q 退出）
+# --------------------------------------------------------------------------
+def _parse_key_seq(seq: bytes) -> Optional[str]:
+    """解析终端按键字节序列：↑=prev，↓=next，q/Ctrl-C=quit。"""
+    if seq in (b"\x1b[A", b"\x1bOA"):
+        return "prev"
+    if seq in (b"\x1b[B", b"\x1bOB"):
+        return "next"
+    if seq in (b"q", b"Q", b"\x03"):
+        return "quit"
+    return None
+
+
+class _KeyReader:
+    """在 TTY 上开启 cbreak 模式非阻塞监听方向键，退出时恢复终端状态。"""
+
+    def __init__(self, stream: Any = None):
+        self._stream = stream if stream is not None else sys.stdin
+        self._fd: Optional[int] = None
+        self._old: Any = None
+        self.enabled = False
+
+    def __enter__(self) -> "_KeyReader":
+        if termios is None or tty is None:
+            return self
+        try:
+            if not self._stream.isatty():
+                return self
+            fd = self._stream.fileno()
+            old = termios.tcgetattr(fd)
+            tty.setcbreak(fd)
+            self._fd = fd
+            self._old = old
+            self.enabled = True
+        except Exception:
+            self._fd = None
+            self._old = None
+            self.enabled = False
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        if self.enabled and self._fd is not None and self._old is not None and termios is not None:
+            try:
+                termios.tcsetattr(self._fd, termios.TCSADRAIN, self._old)
+            except Exception:
+                pass
+        self.enabled = False
+
+    def poll(self, timeout: float = 0.1) -> Optional[str]:
+        if not self.enabled or self._fd is None:
+            if timeout > 0:
+                time.sleep(timeout)
+            return None
+        try:
+            ready, _, _ = select.select([self._fd], [], [], timeout)
+            if not ready:
+                return None
+            ch = os.read(self._fd, 1)
+            if not ch:
+                return None
+            if ch == b"\x1b":
+                buf = ch
+                for _ in range(2):
+                    r2, _, _ = select.select([self._fd], [], [], 0.03)
+                    if not r2:
+                        break
+                    nxt = os.read(self._fd, 1)
+                    if not nxt:
+                        break
+                    buf += nxt
+                return _parse_key_seq(buf)
+            return _parse_key_seq(ch)
+        except Exception:
+            return None
 
 
 # --------------------------------------------------------------------------
@@ -779,7 +952,8 @@ class Player:
                  browser_mode: bool = True, video_mode: str = "stream",
                  prefer_codec: str = "avc", max_height: int = 0, max_qid: int = 0,
                  start_at: float = 0.0, speed: float = 1.0, extra_args: Optional[List[str]] = None,
-                 quiet: bool = False, out_dir: Optional[Path] = None):
+                 quiet: bool = False, out_dir: Optional[Path] = None,
+                 key_reader: Optional[Any] = None):
         self.client = client
         self.media = media
         self.log = log
@@ -793,6 +967,9 @@ class Player:
         self.quiet = quiet
         # 被 Ctrl-C 打断（漫游循环据此决定是否继续）
         self.interrupted = False
+        # 快捷键切集指令：prev | next | quit | None
+        self.nav_action: Optional[str] = None
+        self.key_reader = key_reader
         # realtime 模式的输出目录（漫游时统一存到用户指定目录）
         self.out_dir = Path(out_dir) if out_dir else None
         self.stats = Stats()
@@ -869,31 +1046,43 @@ class Player:
             if n <= 0:
                 return
             end = offset + n - 1
+            r = None
             try:
-                r = self.client.s.get(
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                req = urllib.request.Request(
                     url,
                     headers={**headers, "range": f"bytes={offset}-{end}"},
-                    timeout=30, stream=True,
                 )
-                if r.status_code == 416:
-                    r.close()
-                    return                     # 已到流末尾，正常结束
-                if r.status_code >= 400:
-                    r.close()
-                    raise RuntimeError(f"HTTP {r.status_code}")
+                try:
+                    r = opener.open(req, timeout=30)
+                except urllib.error.HTTPError as he:
+                    if he.code == 416:
+                        he.close()
+                        return                     # 已到流末尾，正常结束
+                    he.close()
+                    raise RuntimeError(f"HTTP {he.code}")
                 if not self.video.size:
                     self.video.size = _total_from_range(r.headers.get("content-range"))
                 chunk_total = 0
-                for chunk in r.iter_content(65536):
-                    if self._stop.is_set():
+                while not self._stop.is_set():
+                    chunk = r.read(65536)
+                    if not chunk:
                         break
                     chunk_total += len(chunk)
                     got += len(chunk)   # 字节由本地代理统一计数，避免重复统计
                 r.close()
-                offset += max(chunk_total, n)
+                r = None
+                if chunk_total == 0:
+                    return
+                offset += chunk_total
                 self.video_plan_bytes = offset
                 fails = 0
             except Exception as exc:
+                if r is not None:
+                    try:
+                        r.close()
+                    except Exception:
+                        pass
                 fails += 1
                 self.stats.note_error(f"视频轨: {exc}")
                 if fails >= 4:
@@ -914,6 +1103,8 @@ class Player:
         started = time.time()
         offset = 0
         seg = 1 << 20
+        fails = 0
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         with open(out_path, "wb") as fh:
             while not self._stop.is_set():
                 # speed 同时作用于播放速度与下载速度，两者保持同一节奏
@@ -924,32 +1115,47 @@ class Player:
                 end = offset + seg - 1
                 if total and offset >= total:
                     break
+                r = None
                 try:
-                    r = self.client.s.get(
-                        url, headers={"accept": "*/*", "range": f"bytes={offset}-{end}"},
-                        timeout=30, stream=True,
+                    req = urllib.request.Request(
+                        url,
+                        headers={"accept": "*/*", "range": f"bytes={offset}-{end}"},
                     )
-                    if r.status_code == 416:
-                        r.close()
-                        break                  # 已取完，正常结束
-                    if r.status_code >= 400:
-                        r.close()
-                        raise RuntimeError(f"HTTP {r.status_code}")
+                    try:
+                        r = opener.open(req, timeout=30)
+                    except urllib.error.HTTPError as he:
+                        if he.code == 416:
+                            he.close()
+                            break                  # 已取完，正常结束
+                        he.close()
+                        raise RuntimeError(f"HTTP {he.code}")
                     if not total:
                         total = _total_from_range(r.headers.get("content-range"))
                     n = 0
-                    for chunk in r.iter_content(65536):
-                        if self._stop.is_set():
+                    while not self._stop.is_set():
+                        chunk = r.read(65536)
+                        if not chunk:
                             break
                         fh.write(chunk)
                         written += len(chunk)
                         n += len(chunk)   # 字节由本地代理统一计数
                     r.close()
+                    r = None
                     if n == 0:
                         break
                     offset += n
+                    fails = 0
                 except Exception as exc:
+                    if r is not None:
+                        try:
+                            r.close()
+                        except Exception:
+                            pass
+                    fails += 1
                     self.stats.note_error(f"视频下载: {exc}")
+                    if fails >= 5:
+                        self.log.warn(f"视频下载连续失败 {fails} 次，已停止：{exc}")
+                        break
                     time.sleep(1.0)
         self.log.info(f"  视频轨已保存 {human_bytes(written)} -> {out_path}")
 
@@ -1038,9 +1244,10 @@ class Player:
                 down_dir = Path(tempfile.mkdtemp(prefix="bilicli-"))
             # 音频不重复下载：在代理层把播放用的同一份字节旁路写入磁盘
             try:
-                afh = open(down_dir / "audio.m4s", "wb")
+                afh = open(down_dir / "audio.m4s", "w+b")
                 self.proxy.tee["audio"] = {"handle": afh, "written": 0,
-                                           "path": down_dir / "audio.m4s"}
+                                           "path": down_dir / "audio.m4s",
+                                           "lock": threading.Lock()}
                 self._audio_handle = afh
             except Exception as exc:
                 self.log.warn(f"无法创建音频输出：{exc}")
@@ -1048,6 +1255,7 @@ class Player:
                 target=self._realtime_download, args=(down_dir / "video.m4s",), daemon=True)
 
         rc = 0
+        prog: Optional[threading.Thread] = None
         try:
             self._ffplay = subprocess.Popen(cmd, stdin=subprocess.DEVNULL)
             if self.video_mode == "stream" and self.video is not None:
@@ -1056,11 +1264,31 @@ class Player:
                 self._video_thread.start()
             prog = threading.Thread(target=self._progress, daemon=True)
             prog.start()
-            rc = self._ffplay.wait()
-            # ffplay 被信号直接杀掉（例如 Ctrl-C 打到整个进程组）也算打断
-            if rc is not None and rc < 0:
+            if self.key_reader is not None:
+                while True:
+                    rc = self._ffplay.poll()
+                    if rc is not None:
+                        break
+                    act = self.key_reader.poll(0.1)
+                    if act in ("next", "prev", "quit"):
+                        self.nav_action = act
+                        if act == "quit":
+                            self.interrupted = True
+                        self._stop.set()
+                        if self._ffplay.poll() is None:
+                            self._ffplay.terminate()
+                            try:
+                                rc = self._ffplay.wait(timeout=3)
+                            except Exception:
+                                self._ffplay.kill()
+                                rc = self._ffplay.wait(timeout=2)
+                        break
+            else:
+                rc = self._ffplay.wait()
+            # ffplay 被信号直接杀掉（例如 Ctrl-C 打到整个进程组）也算打断；按键切集不算
+            if rc is not None and rc < 0 and not self.nav_action:
                 self.interrupted = True
-            if rc == 0:
+            if rc == 0 and not self.nav_action:
                 # 音频放完了，等视频轨把剩余缓冲拉完（浏览器也这样）
                 if self._video_thread and self._video_thread.is_alive():
                     self._video_thread.join(timeout=20)
@@ -1075,6 +1303,8 @@ class Player:
                     self._ffplay.wait(timeout=3)
                 except Exception:
                     self._ffplay.kill()
+            if prog is not None:
+                prog.join(timeout=1.0)
             if self._video_thread:
                 self._video_thread.join(timeout=5)
             self.proxy.stop()
@@ -1383,7 +1613,7 @@ def cmd_search(args, client: Client, log: Log) -> int:
 
 
 def cmd_info(args, client: Client, log: Log) -> int:
-    ref = parse_target(args.target)
+    ref = resolve_target_ref(client, args.target)
     if ref["kind"] == "keyword":
         r = client.search(ref["keyword"], page=1, page_size=1)
         items = (r.get("data") or {}).get("result") or []
@@ -1431,7 +1661,7 @@ def cmd_info(args, client: Client, log: Log) -> int:
 
 
 def cmd_play(args, client: Client, log: Log) -> int:
-    ref = parse_target(args.target)
+    ref = resolve_target_ref(client, args.target)
     if ref["kind"] == "keyword":
         r = client.search(ref["keyword"], page=1, page_size=1)
         items = (r.get("data") or {}).get("result") or []
@@ -1440,7 +1670,9 @@ def cmd_play(args, client: Client, log: Log) -> int:
             return 1
         ref = {"kind": "video", "bvid": items[0].get("bvid")}
         log.info(C.dim(f"  匹配到 {ref['bvid']}"))
-    target = ref.get("bvid") or (f"ep{ref['ep_id']}" if ref.get("ep_id") else "")
+    target = (ref.get("bvid")
+              or (f"av{ref['aid']}" if ref.get("aid") else "")
+              or (f"ep{ref['ep_id']}" if ref.get("ep_id") else ""))
     if not target:
         log.error("无法识别的视频标识")
         return 1
@@ -1482,20 +1714,25 @@ def cmd_roam(args, client: Client, log: Log) -> int:
     seed_bvid = ""
 
     if args.target:
-        ref = parse_target(args.target)
+        ref = resolve_target_ref(client, args.target)
         if ref["kind"] == "keyword":
             keyword = keyword or ref["keyword"]
             if source == "popular":
                 source = "search"
         elif ref["kind"] == "video":
             seed_bvid = ref.get("bvid") or ""
+            if not seed_bvid and ref.get("aid"):
+                try:
+                    v = client.view(aid=ref["aid"])
+                    if v.get("code") == 0:
+                        seed_bvid = (v.get("data") or {}).get("bvid") or ""
+                except Exception as exc:
+                    log.debug(f"av{ref['aid']} 转 BV 失败: {exc}")
             if source == "popular":
                 source = "related"
         else:
             log.error(f"漫游暂不支持 {ref['kind']} 类型，请用 play 播放")
             return 1
-        if ref.get("aid") and not seed_bvid:
-            seed_bvid = ""
 
     if source == "search" and not keyword:
         log.error("--source search 需要 --keyword，或直接传关键词作为位置参数")
@@ -1513,11 +1750,8 @@ def cmd_roam(args, client: Client, log: Log) -> int:
         dlo = dhi = 2.0
     dhi = max(dlo, dhi)
 
-    deadline = 0.0
-    if args.minutes:
-        deadline = time.time() + args.minutes * 60
-    if args.hours:
-        deadline = time.time() + args.hours * 3600
+    total_sec = (args.minutes or 0.0) * 60 + (args.hours or 0.0) * 3600
+    deadline = (time.time() + total_sec) if total_sec > 0 else 0.0
 
     pool = VideoPool(
         client, log, source=source, keyword=keyword, mid=args.mid or 0,
@@ -1537,72 +1771,114 @@ def cmd_roam(args, client: Client, log: Log) -> int:
                 + (f"最多 {args.count} 个" if args.count else "不限数量")
                 + (f" · 限时 {args.hours*60+args.minutes:.0f} 分钟" if deadline else "")
                 + ("" if args.no_expand else " · 相关推荐扩张")))
-    print(C.dim("  按 Ctrl-C 停止"))
+    print(C.dim("  按 ↓ 下一个 · ↑ 上一个 · q/Ctrl-C 停止"))
     print()
 
     agg = Stats()
     played = 0
     skipped = 0
+    history: List[Dict[str, Any]] = []
+    pos = -1
     try:
-        while True:
-            if args.count and played >= args.count:
-                break
-            if deadline and time.time() >= deadline:
-                break
+        with _KeyReader() as keys:
+            while True:
+                if args.count and played >= args.count:
+                    break
+                if deadline and time.time() >= deadline:
+                    break
 
-            v = pool.next()
-            if not v:
-                log.warn("视频池已空，停止漫游")
-                break
+                if pos + 1 < len(history):
+                    pos += 1
+                    v = history[pos]
+                else:
+                    v = pool.next()
+                    if not v:
+                        log.warn("视频池已空，停止漫游")
+                        break
+                    history.append(v)
+                    pos = len(history) - 1
 
-            try:
-                media = resolve(
-                    client, v["bvid"], quality=args.quality,
-                    pn=int(v.get("pn") or 1), prefer_codec=args.codec,
-                    max_height=args.max_height, log=log,
+                try:
+                    media = resolve(
+                        client, v["bvid"], quality=args.quality,
+                        pn=int(v.get("pn") or 1), prefer_codec=args.codec,
+                        max_height=args.max_height, log=log,
+                    )
+                except Exception as exc:
+                    skipped += 1
+                    log.warn(f"跳过 {v['bvid']}：{exc}")
+                    history.pop(pos)
+                    pos -= 1
+                    continue
+                if not media.best_audio():
+                    skipped += 1
+                    log.warn(f"跳过 {v['bvid']}：没有可用音轨")
+                    history.pop(pos)
+                    pos -= 1
+                    continue
+
+                idx = played + 1
+                tag = f"[{idx}/{args.count}]" if args.count else f"[{idx}]"
+                print(f"  {C.cyan(tag)} {C.bold((media.title or v['title'])[:56])}")
+                print(C.dim(f"      {v['bvid']} · UP {media.owner or v['owner'] or '?'} · "
+                            f"{human_time(media.duration)} · {media.quality_label()}"))
+
+                player = Player(
+                    client, media, log=log, volume=args.volume,
+                    browser_mode=(args.mode != "audio"), video_mode=args.mode,
+                    prefer_codec=args.codec, max_height=args.max_height,
+                    start_at=0.0, speed=args.speed, extra_args=args.player_arg,
+                    quiet=True, out_dir=save_dir if args.mode == "realtime" else None,
+                    key_reader=keys,
                 )
-            except Exception as exc:
-                skipped += 1
-                log.warn(f"跳过 {v['bvid']}：{exc}")
-                continue
-            if media.audio is None:
-                skipped += 1
-                log.warn(f"跳过 {v['bvid']}：没有可用音轨")
-                continue
+                player.run()
+                played += 1
+                agg.merge(player.stats)
 
-            idx = played + 1
-            tag = f"[{idx}/{args.count}]" if args.count else f"[{idx}]"
-            print(f"  {C.cyan(tag)} {C.bold((media.title or v['title'])[:56])}")
-            print(C.dim(f"      {v['bvid']} · UP {media.owner or v['owner'] or '?'} · "
-                        f"{human_time(media.duration)} · {media.quality_label()}"))
+                if player.interrupted or player.nav_action == "quit":
+                    break
 
-            player = Player(
-                client, media, log=log, volume=args.volume,
-                browser_mode=(args.mode != "audio"), video_mode=args.mode,
-                prefer_codec=args.codec, max_height=args.max_height,
-                start_at=0.0, speed=args.speed, extra_args=args.player_arg,
-                quiet=True, out_dir=save_dir if args.mode == "realtime" else None,
-            )
-            player.run()
-            played += 1
-            agg.merge(player.stats)
+                if player.nav_action == "prev":
+                    if pos > 0:
+                        pos -= 2  # 循环顶部会 +1，最终落回 pos - 1
+                        print(C.dim("      ↑ 切换上一个视频…"))
+                    else:
+                        pos = -1  # 循环顶部会 +1，最终重播 index 0
+                        print(C.dim("      ↑ 已是第一个视频，重新播放…"))
+                    continue
 
-            if player.interrupted:
-                break
+                pool.expand_from(v["bvid"])
 
-            pool.expand_from(v["bvid"])
+                if player.nav_action == "next":
+                    print(C.dim("      ↓ 切换下一个视频…"))
+                    continue
 
-            total = agg.bytes["audio"] + agg.bytes["video"]
-            rate = total * 8 / max(1.0, agg.elapsed) / 1e6
-            print(C.dim(f"      累计 {human_bytes(total)} · 已播 {played} 个"
-                        f"{' · 跳过 ' + str(skipped) if skipped else ''}"
-                        f" · 平均 {rate:.2f} Mbps · 用时 {human_time(agg.elapsed)}"))
+                total = agg.bytes["audio"] + agg.bytes["video"]
+                rate = total * 8 / max(1.0, agg.elapsed) / 1e6
+                print(C.dim(f"      累计 {human_bytes(total)} · 已播 {played} 个"
+                            f"{' · 跳过 ' + str(skipped) if skipped else ''}"
+                            f" · 平均 {rate:.2f} Mbps · 用时 {human_time(agg.elapsed)}"))
 
-            if args.count and played >= args.count:
-                break
-            if deadline and time.time() >= deadline:
-                break
-            time.sleep(random.uniform(dlo, dhi))
+                if args.count and played >= args.count:
+                    break
+                if deadline and time.time() >= deadline:
+                    break
+                delay_end = time.time() + random.uniform(dlo, dhi)
+                abort_roam = False
+                while time.time() < delay_end:
+                    act = keys.poll(min(0.1, max(0.01, delay_end - time.time())))
+                    if act == "quit":
+                        abort_roam = True
+                        break
+                    if act == "prev":
+                        pos = pos - 2 if pos > 0 else -1
+                        print(C.dim("      ↑ 切换上一个视频…"))
+                        break
+                    if act == "next":
+                        print(C.dim("      ↓ 切换下一个视频…"))
+                        break
+                if abort_roam:
+                    break
     except KeyboardInterrupt:
         print()
 
@@ -1651,6 +1927,16 @@ def cmd_login(args, client: Client, log: Log) -> int:
     return 1
 
 
+def _remove_sqlite_tmp(tmp: Path) -> None:
+    for suffix in ("", "-wal", "-shm"):
+        p = Path(f"{tmp}{suffix}")
+        try:
+            if p.exists():
+                p.unlink()
+        except Exception:
+            pass
+
+
 def _read_firefox_cookies() -> Dict[str, str]:
     """Firefox 的 cookies.sqlite（无加密，可直读）。"""
     root = HOME / "Library/Application Support/Firefox/Profiles"
@@ -1661,8 +1947,11 @@ def _read_firefox_cookies() -> Dict[str, str]:
         db = prof / "cookies.sqlite"
         if not db.exists():
             continue
-        tmp = Path(tempfile.gettempdir()) / f"bili_ff_{os.getpid()}.sqlite"
+        fd, tmp_name = tempfile.mkstemp(prefix="bili_ff_", suffix=".sqlite")
+        os.close(fd)
+        tmp = Path(tmp_name)
         try:
+            os.chmod(tmp, 0o600)
             shutil.copy2(db, tmp)
             con = sqlite3.connect(tmp)
             try:
@@ -1673,6 +1962,8 @@ def _read_firefox_cookies() -> Dict[str, str]:
                 con.close()
         except Exception:
             continue
+        finally:
+            _remove_sqlite_tmp(tmp)
         jar = {k: v for k, v in rows if k in wanted}
         if jar.get("SESSDATA"):
             return jar
@@ -1752,21 +2043,24 @@ def save_cookies(jar: Dict[str, str], source: str, log: Log) -> bool:
 
 def import_browser_cookies(log: Log) -> Dict[str, str]:
     """依次尝试 Firefox / Chromium 系 / Safari。"""
+    notes: List[str] = []
     for name, fn in (("Firefox", _read_firefox_cookies),
                      ("Chrome", None), ("Safari", _read_safari_cookies)):
         jar: Dict[str, str] = {}
         if name == "Chrome":
-            jar = _read_chromium_cookies()
+            jar = _read_chromium_cookies(notes=notes)
         else:
             jar = fn()  # type: ignore[misc]
         if jar.get("SESSDATA"):
-            log.info(C.dim(f"  从 {name} 导��� {len(jar)} 个 Cookie"))
+            log.info(C.dim(f"  从 {name} 导入 {len(jar)} 个 Cookie"))
             if save_cookies(jar, name, log):
                 return jar
+    for msg in notes:
+        log.warn(msg)
     return {}
 
 
-def _read_chromium_cookies() -> Dict[str, str]:
+def _read_chromium_cookies(notes: Optional[List[str]] = None) -> Dict[str, str]:
     bases = [
         HOME / "Library/Application Support/Google/Chrome",
         HOME / "Library/Application Support/Microsoft Edge",
@@ -1775,6 +2069,7 @@ def _read_chromium_cookies() -> Dict[str, str]:
         HOME / "Library/Application Support/Vivaldi",
     ]
     wanted = {"SESSDATA", "bili_jct", "DedeUserID", "DedeUserID__ckMd5", "buvid3", "buvid4"}
+    saw_encrypted = False
     for base in bases:
         if not base.exists():
             continue
@@ -1784,25 +2079,51 @@ def _read_chromium_cookies() -> Dict[str, str]:
                 continue
             jar: Dict[str, str] = {}
             for attempt in ("uri", "copy"):
+                tmp: Optional[Path] = None
                 try:
                     if attempt == "uri":
                         con = sqlite3.connect(f"file:{db}?mode=ro&immutable=1", uri=True)
                     else:
-                        tmp = Path(tempfile.gettempdir()) / f"bili_ck_{os.getpid()}.db"
+                        fd, tmp_name = tempfile.mkstemp(prefix="bili_ck_", suffix=".db")
+                        os.close(fd)
+                        tmp = Path(tmp_name)
+                        os.chmod(tmp, 0o600)
                         shutil.copy2(db, tmp)
                         con = sqlite3.connect(tmp)
                     try:
-                        rows = con.execute(
-                            "SELECT name, value FROM cookies WHERE host_key LIKE '%bilibili%'"
-                        ).fetchall()
+                        try:
+                            rows = con.execute(
+                                "SELECT name, value, length(encrypted_value) FROM cookies WHERE host_key LIKE '%bilibili%'"
+                            ).fetchall()
+                        except sqlite3.OperationalError:
+                            rows = [
+                                (name, val, 0)
+                                for name, val in con.execute(
+                                    "SELECT name, value FROM cookies WHERE host_key LIKE '%bilibili%'"
+                                ).fetchall()
+                            ]
                     finally:
                         con.close()
-                    jar = {k: v for k, v in rows if k in wanted}
+                    for k, v, enc_len in rows:
+                        if k not in wanted:
+                            continue
+                        if v:
+                            jar[k] = v
+                        elif k == "SESSDATA" and enc_len:
+                            saw_encrypted = True
                     break
                 except Exception:
                     continue
+                finally:
+                    if tmp is not None:
+                        _remove_sqlite_tmp(tmp)
             if jar.get("SESSDATA"):
                 return jar
+    if saw_encrypted and notes is not None:
+        notes.append(
+            "检测到 Chromium 系浏览器的 SESSDATA 已加密（macOS 钥匙串加密，无法直读）；"
+            "建议改用 Firefox 登录导入，或执行 `bilicli login --cookie 'SESSDATA=...; bili_jct=...'`。"
+        )
     return {}
 
 
